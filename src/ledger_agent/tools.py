@@ -439,6 +439,6 @@ def custom_tool_definitions() -> list[dict]:
     以后阶段 1 再加别的请求选项，也不会混进带版本的 agent 配置。
     """
     return [
-        {"type": "custom", "name": s["name"], "description": s["description"], "input_schema": s["input_schema"]}
+        {"type": "custom", "name": s["name"], "description": s["description"], "input_schema": s["input_schema"], "eager_input_streaming": True}
         for s in TOOL_SCHEMAS
     ]
