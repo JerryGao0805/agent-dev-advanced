@@ -13,9 +13,9 @@ from typing import Iterator
 
 CATEGORIES = ["餐饮", "交通", "购物", "娱乐", "居住", "医疗", "学习", "其他"]
 
-# 默认数据库放在项目根目录的 data/ 下（已被 .gitignore 忽略）
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "ledger.db"
+# 默认账本放在用户主目录下，和代码装在哪里无关：在源码目录里跑的 REPL 和装成包的 MCP server 用同一本账。
+# （以前由 __file__ 推出项目根目录，装成包以后会指到 site-packages 附近，重装就丢数据。）
+DEFAULT_DB_PATH = Path.home() / ".ledger-agent" / "ledger.db"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS expenses (

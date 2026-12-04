@@ -416,14 +416,26 @@ def describe_action(name: str, tool_input: dict) -> tuple[str, bool]:
     return preview, False
 
 
+def confirmation_preview(name: str, tool_input: dict) -> tuple[str, bool] | None:
+    """确认门的判断部分：None 表示不需要确认，否则返回 (预览或错误文字, 是否出错)。
+
+    三个阶段的 run_tool_with_confirmation 和 MCP server 都从这里判断，区别只在「怎么问用户」：
+    REPL 调用 confirm()，MCP server 通过 elicitation 请客户端去问。
+    """
+    if not requires_confirmation(name):
+        return None
+    return describe_action(name, tool_input)
+
+
 def run_tool_with_confirmation(name: str, tool_input: dict, confirm) -> tuple[str, bool]:
-    """确认门 + 执行，返回 (给模型看的结果, 是否出错)。三个阶段共用，确认门只有这一份。
+    """确认门 + 执行，返回 (给模型看的结果, 是否出错)。三个阶段共用。
 
     确认由代码强制执行，而不是靠 prompt 让模型「记得先问」。危险工具先生成预览：预览出错（参数不合法、记录不存在）就直接把错误交给模型，不打扰用户；
     用户拒绝就返回 REJECTED_BY_USER；只有用户同意才执行。
     """
-    if requires_confirmation(name):
-        preview, is_error = describe_action(name, tool_input)
+    gate = confirmation_preview(name, tool_input)
+    if gate is not None:
+        preview, is_error = gate
         if is_error:
             return preview, True
         if not confirm(preview):
@@ -439,6 +451,6 @@ def custom_tool_definitions() -> list[dict]:
     以后阶段 1 再加别的请求选项，也不会混进带版本的 agent 配置。
     """
     return [
-        {"type": "custom", "name": s["name"], "description": s["description"], "input_schema": s["input_schema"], "eager_input_streaming": True}
+        {"type": "custom", "name": s["name"], "description": s["description"], "input_schema": s["input_schema"]}
         for s in TOOL_SCHEMAS
     ]

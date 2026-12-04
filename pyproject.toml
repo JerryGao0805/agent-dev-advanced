@@ -9,10 +9,12 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.14.0",
+    "mcp>=2.3,<3",
 ]
 
 [project.scripts]
 ledger = "ledger_agent.main:main"
+ledger-mcp = "ledger_agent.mcp_server:main"
 
 [build-system]
 requires = ["uv_build>=0.10.11,<0.11.0"]

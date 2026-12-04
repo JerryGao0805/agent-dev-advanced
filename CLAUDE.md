@@ -15,21 +15,27 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 三个版本要同时保留，不要用一个覆盖另一个。对比见文末的「三个阶段对照」。
 
+另有一个 **MCP server**（`mcp_server.py`，命令 `ledger-mcp`）：把同样的工具通过 MCP（stdio）提供给 Claude Code 等任何 agent，自己不调模型。它是后续路线的第一步：之后的阶段 4 会以阶段 1 的循环为基础，做一个自己的 host，通过 MCP client 使用工具，再通过 model adapter 接入不同厂商的模型（每段对话只用一家）。阶段 1–3 不改。
+
 ## 常用命令
 
 ```bash
 uv run ledger                                   # 启动终端 REPL，阶段 1 手写循环（需要 API 凭证，会花钱）
 uv run ledger --runner                          # 同一个 REPL，阶段 2：Tool Runner + 服务端线程
 uv run ledger --managed                         # 同一个 REPL，阶段 3：Managed Agents（首次运行会在服务端创建 environment、agent、session）
+uv run ledger-mcp                               # 以 stdio 启动账本的 MCP server（等客户端连接；不调模型，不花钱）
 uv run pytest                                   # 全部测试（不调 API，不花钱）
 uv run pytest tests/test_tools.py::test_query_filters   # 单个测试
 LEDGER_DB_PATH=/tmp/x.db uv run ledger          # 换一个数据库文件运行
-sqlite3 data/ledger.db "select * from expenses" # 直接查看账本
+sqlite3 ~/.ledger-agent/ledger.db "select * from expenses" # 直接查看账本
+claude mcp add --scope user ledger -- uv run --directory <仓库路径> ledger-mcp   # 在 Claude Code 里注册 MCP server
 ```
+
+**账本默认在 `~/.ledger-agent/ledger.db`**，和代码装在哪里无关：REPL 和 MCP server（包括装成包的）默认用同一本账；`LEDGER_DB_PATH` 优先。以前默认在仓库的 `data/` 下（由 `__file__` 推出，装成包后会指到 site-packages 附近），2026-12-03 复制到了新位置，`data/` 里的旧文件只是备份。
 
 REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原始对话历史）、`/reset`（清空对话历史，不影响账本和统计；阶段 3 会**永久删除**服务端的旧 session）、`/quit`。
 
-阶段 3 把 environment、agent、session 的 ID 存在账本旁边的 `managed.json`（默认 `data/managed.json`，已在 `.gitignore` 里）。删掉这个文件，下次启动就会在服务端重新创建一套。服务端的对象可以在 Console 查看和删除：https://platform.claude.com/sessions。
+阶段 3 把 environment、agent、session 的 ID 存在账本旁边的 `managed.json`（默认 `~/.ledger-agent/managed.json`）。删掉这个文件，下次启动就会在服务端重新创建一套。服务端的对象可以在 Console 查看和删除：https://platform.claude.com/sessions。
 
 凭证由 SDK 自动解析：`ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`，或 `ant auth login` 保存的 profile。**注意：`env -u ANTHROPIC_API_KEY uv run ledger` 并不能模拟「没有凭证」，SDK 仍会读到 profile 并发出真实请求，会花钱。** 真正没有凭证时，SDK 在发请求时抛出 `TypeError`（不是 `AuthenticationError`），`main.py` 会单独捕获它。
 
@@ -45,12 +51,21 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 
 三个版本都会把用量记进 `UsageTracker`：阶段 1、2 每次请求一条，阶段 3 每轮一条（合计）。
 
+**MCP server 的数据流**：`build_server()` 用 mcp v2 的低层 `Server`，挂上 `RequestStateBoundary` 中间件。`tools/list` 直接由 `TOOL_SCHEMAS` 生成。`tools/call` 的处理是 `_call_tool()`：
+1. `tools.confirmation_preview()` 判断要不要确认。不需要就直接 `execute_tool`；预览出错就把错误交给模型。
+2. 需要确认时，客户端没声明 elicitation 就拒绝（`NO_CONFIRMATION_SUPPORT`）。
+3. 声明了的，按协议分两种：
+   - 旧协议（≤2025-11-25）：`await ctx.session.elicit_form(预览)`，同意后重新生成预览核对一遍。
+   - 2026-07-28 协议：第一次调用返回 `InputRequiredResult`，`request_state` 是（工具、参数、预览）的摘要；客户端带着回答重试时，重新生成预览并核对摘要。
+4. 同意才 `execute_tool`。所有结果都包成 `CallToolResult(is_error=...)`。
+
 分层：
 - `db.py` 只负责存储，没有 LLM 逻辑。
-- `tools.py` 放阶段 1 给模型看的 `TOOL_SCHEMAS`，以及三个版本共用的校验、执行、确认预览（`describe_action`）、`REJECTED_BY_USER`。「确认后执行」是 `run_tool_with_confirmation()`，三个版本共用，确认门只有这一份；阶段 3 的工具定义由 `custom_tool_definitions()` 从 `TOOL_SCHEMAS` 生成。
+- `tools.py` 放阶段 1 给模型看的 `TOOL_SCHEMAS`，以及三个版本共用的校验、执行、确认预览（`describe_action`）、`REJECTED_BY_USER`。确认门只有一份：`confirmation_preview()` 判断要不要确认、预览是什么，`run_tool_with_confirmation()`（三个版本共用）和 MCP server 都调用它，区别只在怎么问用户；阶段 3 的工具定义由 `custom_tool_definitions()` 从 `TOOL_SCHEMAS` 生成。
 - `agent.py` 放阶段 1 的循环和 system prompt（`build_system_prompt()` 带日期；`build_system_prompt_without_date()` 给阶段 3 用，两者只差日期那一段），以及共用的配置常量（`MODEL`、`EFFORT`、`CACHE_TTL`、`SERVER_FALLBACK_MODELS`……）。
 - `runner_agent.py` 放阶段 2 的 `RunnerSession`；`runner_tools.py` 放阶段 2 用 `@beta_tool` 定义的工具。
 - `managed_agent.py` 放阶段 3 的 `ManagedSession`：控制面（environment / agent / session 的生命周期、`managed.json`）和数据面（事件处理、中断、用量）。
+- `mcp_server.py` 放 MCP server：工具清单、确认门的 elicitation 版本（两种协议）、stdio 入口 `main()`。只依赖 `tools.py` 和 `agent.SYSTEM_RULES`（作为 server 的 `instructions`，不带角色和日期）。
 - `display.py` 放共用的终端显示：阶段 1、2 的 `StreamPrinter`，阶段 3 的 `SessionPrinter`，以及 `show_tool_result`、`warn` 等。
 - `usage.py` 放价格表（含阶段 3 的运行时间价格 `RUNTIME_USD_PER_HOUR`）和用量统计。
 - `main.py` 放 REPL、`LoopSession`，以及注入给三个版本的 `confirm` 回调。
@@ -96,6 +111,16 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 
 真实 API 下还没确认的事（用户运行 `uv run ledger --managed` 后再更新这里）：只有自定义工具时是否也会启动沙箱、每轮 `active_seconds` 大约多少；服务端额外加了多少输入 token；Ctrl+C 那套流程在真实服务端上的表现；Haiku 5.5 下逐字预览是否稳定。
 
+#### MCP server 额外的不变量
+
+- **光靠模型自己，永远触发不了删除或修改。** 必须有一个声明了 elicitation 的客户端代为回答"同意"。没声明的客户端调用危险工具时返回 `is_error`，并说明原因。不隐藏工具，否则模型只能说"我没有删除功能"。也不按 `clientInfo` 设白名单，因为名字是客户端自己报的，任何程序都能冒充。客户端声明了 elicitation 却自动回答"同意"（比如 Claude Code 的 Elicitation hook），那是机器主人自己的选择。
+- **不信任工具注解，也不用两步工具。** `destructiveHint` 这类注解只是提示。规范明确说客户端不该根据不可信 server 的注解做决定，所以安全不能靠它。"先预览、再确认"拆成两个工具也不行，那样是模型在替自己确认。
+- **同意绑定到用户看到的预览上。** 用户点"同意"之后，要用数据库的当前内容重新生成预览，和用户看到的那份比对，不一致就不执行（`CHANGED_DURING_CONFIRMATION`）。比如确认期间 REPL 改了这条记录，用户同意删除的就已经不是现在这条了。
+- **`request_state` 由 SDK 加密，不能去掉 `RequestStateBoundary`。** 规范要求 server 把客户端带回来的 `request_state` 当成可能被篡改的数据。低层 `Server` 默认不保护它，要自己挂这个中间件。它用 AES-GCM 加密，绑定方法、工具名、参数和过期时间（10 分钟）；密钥是进程内随机生成的，server 重启后旧的确认请求就失效。重试时换了参数，SDK 直接返回 -32602。我们自己算的摘要主要防"确认期间记录变了"。
+- **handler 不抛异常。** 低层 `Server` 会把异常变成 -32603，模型看不到原因。所以工具错误一律作为 `is_error` 结果返回；elicitation 本身失败（客户端回了错误或断开）当作没确认。
+- **stdout 只用于协议。** `stdio_server()` 运行期间会把 fd 1 指到 stderr，误写的 print 不会弄坏协议。日志写 stderr，只记工具名、协议版本、客户端能不能确认，**不记金额和备注**。
+- **工具清单只取 `name`、`description`、`input_schema` 三个字段。** 阶段 1 专用的 `eager_input_streaming` 不属于 MCP 的工具定义。
+
 ### 测试方式
 
 - `tests/test_tools.py` 直接调用 `execute_tool` / `describe_action`，相当于模拟模型发来一个 `tool_use`。
@@ -103,6 +128,11 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 - `tests/test_usage.py` 测计价，包括回退时按 `usage.iterations` 分模型计价。
 - **阶段 2 的循环在 SDK 里面，所以用"真实 SDK + 假服务器"来测。** `tests/sse.py` 的 `FakeAPI` 用 `httpx2.MockTransport` 构造一个真实的 `anthropic.Anthropic`（SDK 2.x 用的是 `httpx2`，不是 `httpx`），按顺序返回手写的 SSE 回复，并记录每次请求的请求体和请求头。runner、thread helper、流式解析都是真实代码在跑。`test_runner_tools.py` 直接调用 `tool.call(input)`；`test_runner_agent.py` 测整个会话，包括 create 和 continue 请求的形状、撤销、确认等。
 - **阶段 3 同样用真实 SDK + 假服务端。** `tests/sse.py` 的 `FakeManagedAPI` 按「方法 + 路径」分发（agents、environments、sessions、events 的发送 / 列表 / 流），事件流按顺序预先写好，配合 `agent_message`、`custom_tool_use`、`idle`、`usage_snapshot`、`message_preview` 等构造函数。流的内容不依赖我们发了什么，所以 `test_managed_agent.py` 主要检查**我们发出去的请求**：`api.sent()` 是每次 `events.send` 的事件列表，`api.calls(方法, 路径后缀)` 查某类请求，`api.requests` 的顺序可以检查「先开流再发送」。
+- **MCP server 用真实的 mcp client 在进程内连接来测**（`tests/test_mcp_server.py`）。`Client(build_server(), mode="legacy")` 走旧协议；默认的 `mode="auto"` 连进程内的 server 时走 2026-07-28 协议。
+  - 测试里的 `User` 就是 `elicitation_callback`：按预设回答 accept / decline / cancel，记下看到的预览，还能在回答前改数据库，模拟"确认期间记录被改"。不传 callback 的 client 不会声明 elicitation。
+  - 想手动走 MRTR，用 `client.session.call_tool(..., allow_input_required=True)`。注意：`call_tool` 抛出的 `MCPError` 要在 `async with Client` 里面接住，出了 `with` 会被 task group 包成 `ExceptionGroup`。
+  - 进程内的 2026 协议不经过 JSON-RPC 编码。真正走 stdio 的 `ledger-mcp` 只用临时数据库手动冒烟测过（两种协议都通过）。
+  - 7 处保护都做过变异测试：没声明 elicitation 就拒绝、预览出错不询问、拒绝或取消不执行、MRTR 核对摘要、旧协议同意后重新核对、出错不抛异常、`request_state` 加密。
 - **用变异测试检查测试本身是否有效**：把一处保护故意改坏，确认有测试失败，再改回来。阶段 3 的 13 处关键保护（中断时回复悬挂的调用、拒绝时标 `is_error`、只补打没打印的部分、用最后一个快照、先开流再发送、日期只发一次、启动时处理悬挂调用、运行时间计费……）都这样验证过。
 - **测试危险路径时，要用完整合法的参数。** 比如测"被截断的工具调用不执行"，如果给的参数本身就缺字段，工具会因为校验失败而不执行，测试就算去掉了真正的保护也照样通过。
 - 所有测试都用 `monkeypatch.setenv("LEDGER_DB_PATH", tmp_path/...)` 隔离数据库。
