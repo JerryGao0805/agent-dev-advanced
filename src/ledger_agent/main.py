@@ -4,6 +4,7 @@
     uv run ledger             阶段 1：手写的 agent 循环（agent.py）
     uv run ledger --runner    阶段 2：Tool Runner + 服务端线程（runner_agent.py）
     uv run ledger --managed   阶段 3：Managed Agents（managed_agent.py）
+    uv run ledger --host      阶段 4：通用助手 host，工具全部通过 MCP 获得（host_agent.py、tool_hub.py）
 
 对话历史在整个会话期间一直保留，所以 agent 能理解「刚才那笔」之类的上下文。
 阶段 3 的对话存在服务端，退出后再启动还能接着聊。
@@ -18,6 +19,7 @@ import anthropic
 from . import db
 from .agent import MODEL, build_system_prompt, run_turn
 from .display import DIM, RESET, YELLOW
+from .host_agent import HostSession
 from .managed_agent import ManagedSession
 from .runner_agent import RunnerSession
 from .usage import UsageTracker
@@ -93,6 +95,8 @@ def _parse_args() -> argparse.Namespace:
     stage.add_argument("--runner", action="store_true", help="阶段 2：Tool Runner + 服务端线程")
     stage.add_argument("--managed", action="store_true",
                        help="阶段 3：Managed Agents（首次运行会在服务端创建 agent、environment 和 session）")
+    stage.add_argument("--host", action="store_true",
+                       help="阶段 4：通用助手 host，工具通过 MCP 获得（配置：~/.ledger-agent/mcp.json，没有就只连 ledger）")
     return parser.parse_args()
 
 
@@ -127,6 +131,9 @@ def _make_session(args: argparse.Namespace, client: anthropic.Anthropic, usage: 
     if args.managed:
         # 阶段 3 的 system prompt 存在服务端的 agent 配置里，日期另外发送（见 managed_agent.py）
         return ManagedSession(client, confirm=_ask_confirm, usage=usage)
+    if args.host:
+        # 阶段 4 的 system prompt 由各 server 的 instructions 拼成，在 HostSession 里生成
+        return HostSession(client, confirm=_ask_confirm, usage=usage)
     session_cls = RunnerSession if args.runner else LoopSession
     return session_cls(client, build_system_prompt(), confirm=_ask_confirm, usage=usage)
 
@@ -145,44 +152,50 @@ def main() -> None:
     if not _run_reporting_errors(start):
         return
 
-    print(f"💰 记账助手已启动（{session.label}｜模型：{MODEL}｜账本：{db.get_db_path()}）")
-    for note in session.startup_notes:
-        print(f"{DIM}{note}{RESET}")
-    print(_HELP)
+    try:
+        print(f"💰 记账助手已启动（{session.label}｜模型：{MODEL}｜账本：{db.get_db_path()}）")
+        for note in session.startup_notes:
+            print(f"{DIM}{note}{RESET}")
+        print(_HELP)
 
-    while True:
-        try:
-            user_input = input("\n你> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
+        while True:
+            try:
+                user_input = input("\n你> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
 
-        if not user_input:
-            continue
-        if user_input in ("/quit", "/exit"):
-            break
-        if user_input == "/reset":
-            if _run_reporting_errors(session.reset):
-                print("对话历史已清空（账本数据和用量统计不受影响）。")
-            continue
-        if user_input == "/usage":
-            print(usage.report())
-            continue
-        if user_input == "/messages":
-            # 阶段 3 的历史要从服务端取回，也会访问 API
-            _run_reporting_errors(
-                lambda: print(json.dumps(_to_jsonable(session.messages), ensure_ascii=False, indent=2)))
-            continue
-        if user_input.startswith("/"):
-            print(_HELP)
-            continue
+            if not user_input:
+                continue
+            if user_input in ("/quit", "/exit"):
+                break
+            if user_input == "/reset":
+                if _run_reporting_errors(session.reset):
+                    print("对话历史已清空（账本数据和用量统计不受影响）。")
+                continue
+            if user_input == "/usage":
+                print(usage.report())
+                continue
+            if user_input == "/messages":
+                # 阶段 3 的历史要从服务端取回，也会访问 API
+                _run_reporting_errors(
+                    lambda: print(json.dumps(_to_jsonable(session.messages), ensure_ascii=False, indent=2)))
+                continue
+            if user_input.startswith("/"):
+                print(_HELP)
+                continue
 
-        usage.start_turn()
-        _run_reporting_errors(lambda: session.run_turn(user_input))
+            usage.start_turn()
+            _run_reporting_errors(lambda: session.run_turn(user_input))
 
-        # 不管这一轮是正常结束、被撤销还是出错，只要发出过计费请求就显示用量
-        if line := usage.turn_line():
-            print(f"{DIM}{line}{RESET}")
+            # 不管这一轮是正常结束、被撤销还是出错，只要发出过计费请求就显示用量
+            if line := usage.turn_line():
+                print(f"{DIM}{line}{RESET}")
+
+    finally:
+        # 阶段 4 要关闭各 server 的子进程和后台事件循环；其他阶段没有 close()
+        if close := getattr(session, "close", None):
+            close()
 
 
 if __name__ == "__main__":

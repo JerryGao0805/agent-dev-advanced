@@ -131,3 +131,7 @@ async def _serve() -> None:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
     anyio.run(_serve)
+
+
+if __name__ == "__main__":  # host 的默认配置用 python -m ledger_agent.mcp_server 启动
+    main()

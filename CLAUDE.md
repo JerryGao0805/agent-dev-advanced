@@ -12,10 +12,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    - Prompt caching：自动缓存（请求顶层 `cache_control`），`/usage` 显示缓存读 / 写、命中率和节省比例。✅
 2. **阶段 2**：用 Tool Runner + 服务端线程把同样的功能重写一遍（`runner_agent.py`、`runner_tools.py`），和阶段 1 并存，用 `--runner` 切换。✅
 3. **阶段 3**：用 Managed Agents 再实现一遍（`managed_agent.py`），循环跑在服务端，工具仍在本地执行，用 `--managed` 切换。代码和离线测试已完成；真实 API 下还有几件事待确认，见「阶段 3 额外的不变量」末尾。
+4. **阶段 4**：通用助手 host（`host_agent.py` + `tool_hub.py`），用 `--host` 切换。循环按阶段 1 的结构手写，但**工具全部通过 MCP 获得**，host 本身不知道「记账」：记账规则来自 ledger server 的 instructions，删改的确认来自它的 elicitation。代码和离线测试已完成，真实 API 下的手动验证待做。
 
-三个版本要同时保留，不要用一个覆盖另一个。对比见文末的「三个阶段对照」。
+四个版本要同时保留，不要用一个覆盖另一个。对比见文末的「阶段对照」。
 
-另有一个 **MCP server**（`mcp_server.py`，命令 `ledger-mcp`）：把同样的工具通过 MCP（stdio）提供给 Claude Code 等任何 agent，自己不调模型。它是后续路线的第一步：之后的阶段 4 会以阶段 1 的循环为基础，做一个自己的 host，通过 MCP client 使用工具，再通过 model adapter 接入不同厂商的模型（每段对话只用一家）。阶段 1–3 不改。
+另有一个 **MCP server**（`mcp_server.py`，命令 `ledger-mcp`）：把同样的工具通过 MCP（stdio）提供给 Claude Code 等任何 agent，自己不调模型。2026-12-04 在 Claude Code 里手动验证通过。
+
+**后续路线**（为了避免被一家模型厂商锁定）：① MCP server ✅ → ② 阶段 4 host 通过 MCP 使用工具 ✅ → ③ 阶段 4 的模型调用放到 model adapter 后面，先只实现 Anthropic → ④ 接第二家。「避免锁定」指每段对话只用一家模型、下次可以换，不支持对话中途换；所以历史保留厂商原始格式，由 adapter 负责。锁定与否取决于**循环和历史在谁手里**：阶段 2、3 把循环交给了 Anthropic，阶段 4 必须自己写。MCP SDK（`mcp` 包，Linux Foundation 旗下项目）和模型厂商无关，可以放心用。
 
 ## 常用命令
 
@@ -23,6 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 uv run ledger                                   # 启动终端 REPL，阶段 1 手写循环（需要 API 凭证，会花钱）
 uv run ledger --runner                          # 同一个 REPL，阶段 2：Tool Runner + 服务端线程
 uv run ledger --managed                         # 同一个 REPL，阶段 3：Managed Agents（首次运行会在服务端创建 environment、agent、session）
+uv run ledger --host                            # 同一个 REPL，阶段 4：通用助手 host，工具来自 MCP server（配置 ~/.ledger-agent/mcp.json，没有就只连 ledger）
 uv run ledger-mcp                               # 以 stdio 启动账本的 MCP server（等客户端连接；不调模型，不花钱）
 uv run pytest                                   # 全部测试（不调 API，不花钱）
 uv run pytest tests/test_tools.py::test_query_filters   # 单个测试
@@ -41,7 +45,7 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 
 ## 架构
 
-`main.py` 根据命令行开关选择 `LoopSession`（阶段 1，默认）、`RunnerSession`（阶段 2，`--runner`）或 `ManagedSession`（阶段 3，`--managed`）。三者接口相同：`label`、`startup_notes`（启动时额外打印的说明，只有阶段 3 非空）、`run_turn(user_input)`、`reset()`、`messages`。REPL 的命令、每轮的用量行都共用；异常处理链在 `_run_reporting_errors()` 里，启动、每一轮、`/reset`、`/messages` 都经过它（阶段 3 在这几处都会访问 API）。
+`main.py` 根据命令行开关选择 `LoopSession`（阶段 1，默认）、`RunnerSession`（阶段 2，`--runner`）、`ManagedSession`（阶段 3，`--managed`）或 `HostSession`（阶段 4，`--host`）。接口相同（阶段 4 另有 `close()`，REPL 退出时在 `finally` 里调用）：`label`、`startup_notes`（启动时额外打印的说明，只有阶段 3 非空）、`run_turn(user_input)`、`reset()`、`messages`。REPL 的命令、每轮的用量行都共用；异常处理链在 `_run_reporting_errors()` 里，启动、每一轮、`/reset`、`/messages` 都经过它（阶段 3 在这几处都会访问 API）。
 
 **阶段 1 的数据流**：`LoopSession` → `agent.run_turn()`（手写循环）→ `_stream_response()` 调用 `client.beta.messages.stream()`，交给 `display.StreamPrinter` 边收边打印 → 模型返回 `tool_use` → `tools.run_tool_with_confirmation()`：如果是危险工具，先 `describe_action()` 生成预览，再通过 `confirm()` 问用户 → `tools.execute_tool()`（校验参数并分发）→ `db.py`（SQL）→ 结果包装成 `tool_result` → 回到循环再次请求模型。
 
@@ -59,12 +63,19 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
    - 2026-07-28 协议：第一次调用返回 `InputRequiredResult`，`request_state` 是（工具、参数、预览）的摘要；客户端带着回答重试时，重新生成预览并核对摘要。
 4. 同意才 `execute_tool`。所有结果都包成 `CallToolResult(is_error=...)`。
 
+**阶段 4 的数据流**：
+1. `HostSession` 构造时：`tool_hub.load_server_specs()` 读 `~/.ledger-agent/mcp.json`（`LEDGER_HOST_CONFIG` 优先；没有就用 `default_specs()`，只有 ledger，用 `python -m ledger_agent.mcp_server` 启动）。然后 `ToolHub.start()`：在后台线程起一个 anyio blocking portal，逐个连接 server（stdio 子进程的 stderr 写进 `~/.ledger-agent/logs/<name>.log`），`list_tools` 汇总成 `server__tool` 形式的工具清单，收集各 server 的 `instructions`。最后用 `build_host_system_prompt()` 生成 system：通用角色 + 日期 + 各 server 的说明。
+2. `run_turn()`（结构同阶段 1）：`_request_params(system, hub.tools, messages)` → `agent._stream_response()` → `agent._history_content()` → 遇到 `tool_use` 就 `hub.call(name, input)`。
+3. `hub.call()`：查路由表 → 如果这个 server 是 `ask_before_call`，先 `confirm()` 一次 → `portal.start_task_soon(client.call_tool)` → 主线程轮询一个队列，直到调用完成。期间 server 发来的 elicitation（旧协议是 server 主动推送，2026 协议由 SDK 的 MRTR 驱动，两者走同一个回调）被回调放进队列，主线程用 `confirm()` 问用户，再把答案交回去。结果用 `_convert()` 转成 tool_result 的 content。
+
 分层：
 - `db.py` 只负责存储，没有 LLM 逻辑。
 - `tools.py` 放阶段 1 给模型看的 `TOOL_SCHEMAS`，以及三个版本共用的校验、执行、确认预览（`describe_action`）、`REJECTED_BY_USER`。确认门只有一份：`confirmation_preview()` 判断要不要确认、预览是什么，`run_tool_with_confirmation()`（三个版本共用）和 MCP server 都调用它，区别只在怎么问用户；阶段 3 的工具定义由 `custom_tool_definitions()` 从 `TOOL_SCHEMAS` 生成。
 - `agent.py` 放阶段 1 的循环和 system prompt（`build_system_prompt()` 带日期；`build_system_prompt_without_date()` 给阶段 3 用，两者只差日期那一段），以及共用的配置常量（`MODEL`、`EFFORT`、`CACHE_TTL`、`SERVER_FALLBACK_MODELS`……）。
 - `runner_agent.py` 放阶段 2 的 `RunnerSession`；`runner_tools.py` 放阶段 2 用 `@beta_tool` 定义的工具。
 - `managed_agent.py` 放阶段 3 的 `ManagedSession`：控制面（environment / agent / session 的生命周期、`managed.json`）和数据面（事件处理、中断、用量）。
+- `host_agent.py` 放阶段 4 的循环、system prompt（`HOST_ROLE` + 日期 + 各 server 的说明）和 `HostSession`。复用 `agent.py` 的常量、`_stream_response`、`_history_content`、`date_context`，**不 import `tools.py` / `db.py`**。
+- `tool_hub.py` 放 `ToolHub`（连接、汇总、路由、elicitation 渲染、关闭）和配置读取。同样不 import `tools.py` / `db.py`。
 - `mcp_server.py` 放 MCP server：工具清单、确认门的 elicitation 版本（两种协议）、stdio 入口 `main()`。只依赖 `tools.py` 和 `agent.SYSTEM_RULES`（作为 server 的 `instructions`，不带角色和日期）。
 - `display.py` 放共用的终端显示：阶段 1、2 的 `StreamPrinter`，阶段 3 的 `SessionPrinter`，以及 `show_tool_result`、`warn` 等。
 - `usage.py` 放价格表（含阶段 3 的运行时间价格 `RUNTIME_USD_PER_HOUR`）和用量统计。
@@ -121,6 +132,20 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 - **stdout 只用于协议。** `stdio_server()` 运行期间会把 fd 1 指到 stderr，误写的 print 不会弄坏协议。日志写 stderr，只记工具名、协议版本、客户端能不能确认，**不记金额和备注**。
 - **工具清单只取 `name`、`description`、`input_schema` 三个字段。** 阶段 1 专用的 `eager_input_streaming` 不属于 MCP 的工具定义。
 
+#### 阶段 4 额外的不变量
+
+- **host 只能通过 MCP 使用工具。** `host_agent.py`、`tool_hub.py` 不直接 import `tools.py` / `db.py`，`test_host_code_does_not_import_tools_or_db` 用 AST 检查这一点。host 不知道哪些工具危险：ledger 的删改确认由 server 通过 elicitation 发起。（间接 import 不算：`host_agent.py` 用了 `agent.py` 的常量和流式函数，而 `agent.py` 自己 import 了 `tools.py`。第 3 步把模型调用移进 adapter 时可以顺便断开。）
+- **和人的交互只在主线程。** elicitation 回调运行在 portal 的事件循环线程里，只负责把请求放进队列、等待答案；`input()` 一律在主线程调用。如果在后台线程里 `input()`，Ctrl+C 只会打断主线程，后台的 `input()` 会把用户下一次输入的内容吞掉。主线程等结果时带超时轮询队列，保证 Ctrl+C 随时能打断。
+- **Ctrl+C 有两道保护，任一都够用。** 一是给挂起的确认回 `cancel`（`_answer`），二是取消调用任务（`call()` 里的 `future.cancel()`），SDK 取消调用时也会取消它引发的 elicitation 回调。两道都去掉，hub 会卡住，`test_ctrl_c_while_confirming_propagates_and_hub_keeps_working` 能抓到；只去掉其中一道，测试抓不到（真实 stdio 的旧协议下也验证过，行为没有差别）。
+- **工具清单和 system 在整个会话里不变**（缓存前缀）。`start()` 时取一次，`/reset` 只清空历史；server 之后发来的 `tools/list_changed` 一律忽略。
+- **工具名一律是 `server__tool`**，必须符合 `^[a-zA-Z0-9_-]{1,64}$`（保守地按 64 字符算）。不合法或重名的工具打印警告后跳过。加 server 不会改变已有工具的名字。
+- **`hub.call()` 除了 Ctrl+C 永不抛异常。** 工具不存在、MCPError、连接断开、server 进程退出，都作为 `is_error` 结果返回，历史始终合法。启动失败的 server 被跳过，不影响其他 server。
+- **第三方 server 默认每次调用前问一次**（`ask_before_call`，配置里默认 `true`），不信任注解。默认配置里的 ledger 是 `false`：它自己会通过 elicitation 确认删改，不用再多问一次。
+- **SDK 启动 stdio 子进程时，只传 HOME、LOGNAME、PATH、SHELL、TERM、USER 这几个环境变量**，配置里的 `env` 叠加在这些之上。所以 `default_specs()` 必须显式传 `LEDGER_DB_PATH`，否则 server 会悄悄用默认位置的账本。真实 stdio 的那个测试会把 HOME 也指到临时目录，这样即使变异测试去掉了这一步，也碰不到真实账本。
+- **server 的 stderr 不能进终端。** `Client(StdioServerParameters)` 固定把 stderr 输出到终端，所以要自己构造 `stdio_client(params, errlog=日志文件)` 再交给 `Client`。
+- **不开 `eager_input_streaming`。** 工具来自任意 server，不一定自己校验参数；不开时 API 至少保证参数是合法 JSON。eager 是 Anthropic 专有的，第 3 步的 adapter 也用不上它。
+- **第 2 步不支持的**：elicitation 中带字段的表单和 url 模式（打印警告后返回 decline）、`tools/list_changed`、HTTP 传输的 server。
+
 ### 测试方式
 
 - `tests/test_tools.py` 直接调用 `execute_tool` / `describe_action`，相当于模拟模型发来一个 `tool_use`。
@@ -131,8 +156,12 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
 - **MCP server 用真实的 mcp client 在进程内连接来测**（`tests/test_mcp_server.py`）。`Client(build_server(), mode="legacy")` 走旧协议；默认的 `mode="auto"` 连进程内的 server 时走 2026-07-28 协议。
   - 测试里的 `User` 就是 `elicitation_callback`：按预设回答 accept / decline / cancel，记下看到的预览，还能在回答前改数据库，模拟"确认期间记录被改"。不传 callback 的 client 不会声明 elicitation。
   - 想手动走 MRTR，用 `client.session.call_tool(..., allow_input_required=True)`。注意：`call_tool` 抛出的 `MCPError` 要在 `async with Client` 里面接住，出了 `with` 会被 task group 包成 `ExceptionGroup`。
-  - 进程内的 2026 协议不经过 JSON-RPC 编码。真正走 stdio 的 `ledger-mcp` 只用临时数据库手动冒烟测过（两种协议都通过）。
+  - 进程内的 2026 协议不经过 JSON-RPC 编码。真实 stdio 的路径由 `test_tool_hub.py` 的 stdio 测试覆盖（2026 协议）；旧协议走 stdio 只手动测过。
   - 7 处保护都做过变异测试：没声明 elicitation 就拒绝、预览出错不询问、拒绝或取消不执行、MRTR 核对摘要、旧协议同意后重新核对、出错不抛异常、`request_state` 加密。
+- **阶段 4 用"假的 Anthropic client + 真实的 MCP server"来测。**
+  - `tests/test_tool_hub.py`：hub 连进程内的 ledger（`build_server()`）和一个假的 `other` server（有一个和 ledger 同名的工具、一个会抛异常的工具、一个名字不合法的工具，`ask_before_call=True`）。`User` 扮演 `confirm`：按预设依次回答 True、False 或抛出一个异常。另有一个真实 stdio 的测试：用 `default_specs()` 启动子进程，检查 `LEDGER_DB_PATH` 确实传了过去、日志写进了文件、终端里没有 server 的输出。
+  - `tests/test_host_agent.py`：直接用 `from test_agent import FakeClient, reply, tool_use, text`，配合进程内的 ledger server 测完整的一轮，以及 AST 检查。
+  - 变异测试验证过：默认配置不传 `LEDGER_DB_PATH`、忽略 `ask_before_call`、不问用户就同意 elicitation、工具名不加前缀、出错时不撤销本轮、`max_tokens` 时也执行工具、host 直接 import `db`、Ctrl+C 两道保护都去掉。
 - **用变异测试检查测试本身是否有效**：把一处保护故意改坏，确认有测试失败，再改回来。阶段 3 的 13 处关键保护（中断时回复悬挂的调用、拒绝时标 `is_error`、只补打没打印的部分、用最后一个快照、先开流再发送、日期只发一次、启动时处理悬挂调用、运行时间计费……）都这样验证过。
 - **测试危险路径时，要用完整合法的参数。** 比如测"被截断的工具调用不执行"，如果给的参数本身就缺字段，工具会因为校验失败而不执行，测试就算去掉了真正的保护也照样通过。
 - 所有测试都用 `monkeypatch.setenv("LEDGER_DB_PATH", tmp_path/...)` 隔离数据库。
@@ -166,25 +195,26 @@ REPL 内命令：`/usage`（token 用量和费用明细）、`/messages`（原�
   - 流里收到 idle 之后，`sessions.retrieve()` 的 `status` 可能还要过一会儿才变；在那之前删除 session 会返回 400（`_wait_until_not_running()`）。
   - 参考：skill 里的 `shared/managed-agents-*.md` 和 `python/managed-agents/README.md`，以及文档 https://platform.claude.com/docs/en/managed-agents/overview 。
 
-## 三个阶段对照
+## 阶段对照
 
-| 功能 | 阶段 1：手写循环（`agent.py`） | 阶段 2：Tool Runner + 线程（`runner_agent.py`） | 阶段 3：Managed Agents（`managed_agent.py`） |
-|---|---|---|---|
-| 循环在哪里跑 | 自己写 `run_turn` | SDK 里（`thread.tool_runner()`），仍在本进程 | **Anthropic 服务端**，本进程只处理事件 |
-| 对话历史 | 自己维护 `messages`，每次请求发送全部 | 服务端线程，之后只发新增消息；空闲 5 分钟过期，helper 自动重发 | 服务端 session，**一直保存到删除**；重启 REPL 能接着聊 |
-| `tool_use_id` 配对、截断时不执行工具 | 自己写 | SDK 负责（手动调用时要自己查 stop_reason） | 服务端负责 |
-| 工具定义 | 手写 JSON Schema（`TOOL_SCHEMAS`） | 由类型注解和 docstring 生成，要补 `strict=True` 和可读的校验错误 | `TOOL_SCHEMAS` 改成 `type: custom`，存在服务端的 agent 配置里（带版本） |
-| 工具在哪里执行 | 本进程 | 本进程（runner 调用工具函数） | 本进程（收到 `agent.custom_tool_use` 后执行，再发回结果） |
-| 危险操作确认（都调用 `run_tool_with_confirmation`） | 循环里 | 工具函数里（`_dispatch`） | 事件处理里（`_run_custom_tool`） |
-| 撤销本轮 | `del messages[turn_start:]` | `fork()` 存档，失败时换回；下一轮重传完整历史 | **做不到**，也不需要：历史合法由服务端保证 |
-| 中断（Ctrl+C） | 撤销本轮 | 撤销本轮 | 先回复悬挂的工具调用，再发 `user.interrupt`，等它停下 |
-| 流式显示 | 自己处理 `content_block_*` 事件（`StreamPrinter`） | 同阶段 1 | 另一套事件格式（`SessionPrinter`）；**看不到思考内容** |
-| 缓存 | 自己加顶层 `cache_control` | 同阶段 1 | 服务端自动做 |
-| 用量和费用 | 每次请求的 `usage` | 同阶段 1 | session 的**累计快照**，自己算差值；另加运行时间费 $0.08/小时 |
-| 服务端状态的生命周期 | 无 | 线程（自动过期，不用管） | environment、agent（版本）、session 都要管：创建、更新、恢复、删除，ID 存在 `managed.json` |
-| 循环部分的代码量（去掉空行、注释、文档字符串） | `agent.py` 134 行 | `runner_agent.py` 83 行 | `managed_agent.py` 291 行（控制面 80、事件处理 121、`/messages` 28） |
+| 功能 | 阶段 1：手写循环（`agent.py`） | 阶段 2：Tool Runner + 线程（`runner_agent.py`） | 阶段 3：Managed Agents（`managed_agent.py`） | 阶段 4：通用助手 host（`host_agent.py` + `tool_hub.py`） |
+|---|---|---|---|---|
+| 循环在哪里跑 | 自己写 `run_turn` | SDK 里（`thread.tool_runner()`），仍在本进程 | **Anthropic 服务端**，本进程只处理事件 | 自己写 `run_turn`（结构同阶段 1） |
+| 对话历史 | 自己维护 `messages`，每次请求发送全部 | 服务端线程，之后只发新增消息；空闲 5 分钟过期，helper 自动重发 | 服务端 session，**一直保存到删除**；重启 REPL 能接着聊 | 同阶段 1 |
+| `tool_use_id` 配对、截断时不执行工具 | 自己写 | SDK 负责（手动调用时要自己查 stop_reason） | 服务端负责 | 自己写（同阶段 1） |
+| 工具定义 | 手写 JSON Schema（`TOOL_SCHEMAS`） | 由类型注解和 docstring 生成，要补 `strict=True` 和可读的校验错误 | `TOOL_SCHEMAS` 改成 `type: custom`，存在服务端的 agent 配置里（带版本） | 各 MCP server 的 `tools/list`，名字加 `server__` 前缀；不开 eager |
+| 工具在哪里执行 | 本进程 | 本进程（runner 调用工具函数） | 本进程（收到 `agent.custom_tool_use` 后执行，再发回结果） | **MCP server 子进程**（hub 按名字路由） |
+| 危险操作确认（都调用 `run_tool_with_confirmation`） | 循环里 | 工具函数里（`_dispatch`） | 事件处理里（`_run_custom_tool`） | **server 通过 elicitation 发起**，hub 在主线程用 `confirm()` 问；第三方 server 另有 `ask_before_call` |
+| 撤销本轮 | `del messages[turn_start:]` | `fork()` 存档，失败时换回；下一轮重传完整历史 | **做不到**，也不需要：历史合法由服务端保证 | 同阶段 1 |
+| 中断（Ctrl+C） | 撤销本轮 | 撤销本轮 | 先回复悬挂的工具调用，再发 `user.interrupt`，等它停下 | 撤销本轮；挂起的确认回 cancel，并取消调用任务 |
+| 流式显示 | 自己处理 `content_block_*` 事件（`StreamPrinter`） | 同阶段 1 | 另一套事件格式（`SessionPrinter`）；**看不到思考内容** | 同阶段 1 |
+| 缓存 | 自己加顶层 `cache_control` | 同阶段 1 | 服务端自动做 | 同阶段 1（工具清单和 system 在启动时固定） |
+| 用量和费用 | 每次请求的 `usage` | 同阶段 1 | session 的**累计快照**，自己算差值；另加运行时间费 $0.08/小时 | 同阶段 1 |
+| 服务端状态的生命周期 | 无 | 线程（自动过期，不用管） | environment、agent（版本）、session 都要管：创建、更新、恢复、删除，ID 存在 `managed.json` | 各 server 子进程：启动时连接，退出时 `close()` |
+| 循环部分的代码量（去掉空行、注释、文档字符串） | `agent.py` 134 行 | `runner_agent.py` 83 行 | `managed_agent.py` 291 行（控制面 80、事件处理 121、`/messages` 28） | `host_agent.py` 125 行 + `tool_hub.py` 169 行（同一统计方法下 `agent.py` 是 126 行） |
 
 结论：
 - **阶段 2** 省掉的是"循环 + 历史 + 配对"这些固定流程，代码量大约是阶段 1 的六成。确认、撤销、用量、显示这类和具体应用相关的逻辑仍要自己写，而且有几处要特别注意（阶段 2 不变量）。
 - **阶段 3** 把循环、历史、配对、截断处理、缓存全交给了服务端，但在这个项目里代码反而最多。多出来的是两类新工作：一是**管理服务端的长期对象**（environment、带版本的 agent、可恢复的 session）；二是**事件协议**（十几种事件，加上 `requires_action` 时不能发新消息这条规则带来的中断和恢复处理）。它的优势（云沙箱、长时间运行、异步任务、对话持久化）在一个工具全在本地、一问一答的记账 REPL 里大多用不上。
-- 三个阶段不变的部分：工具在本进程执行，账本在本地 SQLite，危险操作的确认由代码强制执行。抽象层越高，交出去的是"怎么调度"，留下的始终是"能做什么、要不要做"。
+- **阶段 4** 的循环和阶段 1 几乎一样，多出来的代码都在 `tool_hub.py`：连接和关闭 server、路由，以及把 async 的 MCP SDK 接进同步的循环（portal 线程、主线程交互、Ctrl+C）。换来的是 host 和工具彻底分开：加工具只需要加 server，host 一行都不用改。
+- 四个阶段不变的部分：账本在本地 SQLite，危险操作的确认由代码强制执行（阶段 1–3 在本进程，阶段 4 在 ledger server 里）。抽象层越高，交出去的是"怎么调度"，留下的始终是"能做什么、要不要做"。
